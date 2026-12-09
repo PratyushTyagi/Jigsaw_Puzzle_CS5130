@@ -1,4 +1,4 @@
-"""PERSON 4 - Simulated annealing (search) + Learned classifier (edge scorer).
+"""PERSON 4 - Simulated annealing + Genetic algorithm (searches) + Learned classifier (edge scorer).
 
 Train the classifier once (GPU recommended), then it works like any other scorer:
     python person4_anneal_learned.py --train --data dataset/
@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 
-from common import (BLANK, BOTTOM, DIRS, LEFT, PENALTY, RIGHT, TAB, Timer, energy, frame_ok,
+from common import (BLANK, BOTTOM, DIRS, FLAT, LEFT, PENALTY, RIGHT, TAB, TOP, Timer, energy, frame_ok,
                     opposite, pair_cost, side_facing)
 from person2_greedy_gradient import greedy_reading
 
@@ -122,6 +122,193 @@ def anneal(puzzle, C, time_limit=60, seed=0, iters_per_piece=2000, start_accept=
         else:
             undo(cells, old)
     return {"grid": best_grid, "nodes": nodes, "timed_out": timed_out}
+
+
+# ------------------------------------------------------------------ search 2: genetic algorithm
+def genetic(puzzle, C, time_limit=60, seed=0, pop_size=60, elite=4, tournament=3, mutation_rate=0.3,
+            max_generations=500, patience=80):
+    """Evolve a population of complete assemblies; fitness = energy (lower is better).
+
+    Individual: every cell holds one (piece, r). Corner / edge / interior pieces only go in corner / edge /
+      interior cells (same groups as anneal's swaps), whenever the side types allow it.
+    Start: the greedy_reading solution (same start as anneal), mutated copies of it, and random assemblies.
+    Crossover (region + fill): copy a random rectangle from parent A (keeps A's correct blocks together),
+      take every other cell from parent B whose piece is still free, then fill the holes greedily with the
+      cheapest leftover (piece, r), most-surrounded hole first.
+    Mutation: swap two pieces of the same kind and re-turn both to their best orientation, or turn one
+      interior piece.
+    Selection: tournament; the `elite` best survive unchanged. Stops at the time limit, `max_generations`,
+      or after `patience` generations without a better best.
+    Node expansion = one cell assigned in a new child, or one cell changed by a mutation.
+    """
+    rng = np.random.default_rng(seed)
+    timer = Timer(time_limit)
+    R, W, N = puzzle.R, puzzle.C, puzzle.n
+    K = R * W                                   # cells
+    M = max(N, K)                               # items: real pieces 0..N-1, then "empty" fillers
+    types = puzzle.types()
+    piece_of = np.minimum(np.arange(M), N)      # item -> row in the tables below (N = empty cell)
+
+    # Tables with one extra "empty" piece N, so fitness == energy() exactly: an impossible edge costs
+    # PENALTY, an empty cell costs PENALTY, and touching an empty cell costs nothing.
+    Cp = np.zeros((N + 1, 4, N + 1, 4))
+    Cp[:N, :, :N, :] = np.where(np.isfinite(C), C, PENALTY)
+    ys, xs = np.divmod(np.arange(K), W)
+    border = np.stack([ys == 0, xs == W - 1, ys == R - 1, xs == 0], axis=1)      # K x 4 (TOP..LEFT)
+    FP = np.full((N + 1, 4, K), PENALTY)        # frame penalty of piece p turned r in cell k
+    for r in range(4):
+        bad = np.zeros((N, K), bool)
+        for d in range(4):
+            flat = types[:, side_facing(r, d)] == FLAT
+            bad |= flat[:, None] != border[None, :, d]
+        FP[:N, r] = np.where(bad, PENALTY, 0.0)
+    nbr = np.full((K, 4), -1)
+    for d, (dy, dx) in DIRS.items():
+        ok = (ys + dy >= 0) & (ys + dy < R) & (xs + dx >= 0) & (xs + dx < W)
+        nbr[ok, d] = (ys + dy)[ok] * W + (xs + dx)[ok]
+    sf = np.array([[side_facing(r, d) for d in range(4)] for r in range(4)])     # sf[r, d]
+    cells_all = np.arange(K)
+
+    # Groups: corner / edge / interior if the side types match the frame, else one group for everything.
+    cell_cls = border.sum(1)
+    piece_cls = np.minimum((types == FLAT).sum(1), 2)
+    matched = N == K and all((cell_cls == k).sum() == (piece_cls == k).sum() for k in range(3))
+    item_pool = piece_cls if matched else np.zeros(M, int)
+    cell_pool = cell_cls if matched else np.zeros(K, int)
+    pool_cells = [np.nonzero(cell_pool == k)[0] for k in range(3)]
+    pool_items = [np.nonzero(item_pool == k)[0] for k in range(3)]
+    swap_pools = [k for k in range(3) if len(pool_cells[k]) >= 2]
+    turnable = pool_cells[0] if matched else cells_all          # cells where turning a piece makes sense
+
+    def fitness(P, T):
+        pp, TT = piece_of[P].reshape(R, W), T.reshape(R, W)
+        e = FP[pp.ravel(), T, cells_all].sum()
+        e += Cp[pp[:, :-1], (RIGHT - TT[:, :-1]) % 4, pp[:, 1:], (LEFT - TT[:, 1:]) % 4].sum()
+        e += Cp[pp[:-1], (BOTTOM - TT[:-1]) % 4, pp[1:], (TOP - TT[1:]) % 4].sum()
+        return e
+
+    def turn_costs(items, k, P, T):
+        """len(items) x 4: cost of putting each item in cell k with each turn, given filled neighbors."""
+        p = piece_of[items]
+        cost = FP[p, :, k].copy()
+        for d in range(4):
+            nb = nbr[k, d]
+            if nb >= 0 and P[nb] >= 0:
+                cost += Cp[p[:, None], sf[None, :, d], piece_of[P[nb]], (opposite(d) - T[nb]) % 4]
+        return cost
+
+    def best_turn(k, P, T):
+        T[k] = int(np.argmin(turn_costs(P[k:k + 1], k, P, T)[0]))
+
+    def complete(P, T, greedy=True):
+        """Fill every cell with P == -1 from its group's unused items. Returns cells filled."""
+        used = np.zeros(M, bool)
+        used[P[P >= 0]] = True
+        filled = 0
+        for g in range(3):
+            holes = list(pool_cells[g][P[pool_cells[g]] < 0])
+            left = pool_items[g][~used[pool_items[g]]]
+            filled += len(holes)
+            if not greedy:
+                left = rng.permutation(left)
+                for k, it in zip(holes, left):
+                    P[k] = it
+                for k in holes:
+                    best_turn(k, P, T)
+                continue
+            while holes:
+                n_filled = [sum(nb >= 0 and P[nb] >= 0 for nb in nbr[k]) for k in holes]
+                k = holes.pop(int(np.argmax(n_filled)))
+                cost = turn_costs(left, k, P, T)
+                i, r = np.unravel_index(np.argmin(cost), cost.shape)
+                P[k], T[k] = left[i], r
+                left = np.delete(left, i)
+        return filled
+
+    def mutate(P, T):
+        """One random move in place. Returns cells changed."""
+        if len(turnable) and rng.random() < 0.2:
+            k = turnable[rng.integers(len(turnable))]
+            T[k] = (T[k] + rng.integers(1, 4)) % 4
+            return 1
+        sizes = np.array([len(pool_cells[g]) for g in swap_pools], float)
+        cells = pool_cells[swap_pools[rng.choice(len(swap_pools), p=sizes / sizes.sum())]]
+        a, b = rng.choice(cells, 2, replace=False)
+        P[a], P[b] = P[b], P[a]
+        best_turn(a, P, T)
+        best_turn(b, P, T)
+        return 2
+
+    def crossover(A, B):
+        P, T = np.full(K, -1), np.zeros(K, int)
+        h, w = rng.integers(1, R + 1), rng.integers(1, W + 1)
+        y0, x0 = rng.integers(0, R - h + 1), rng.integers(0, W - w + 1)
+        rect = (ys >= y0) & (ys < y0 + h) & (xs >= x0) & (xs < x0 + w)
+        P[rect], T[rect] = A[0][rect], A[1][rect]
+        used = np.zeros(M, bool)
+        used[P[rect]] = True
+        take = ~rect & ~used[B[0]]
+        P[take], T[take] = B[0][take], B[1][take]
+        complete(P, T)
+        return P, T
+
+    # ---- start population
+    start = greedy_reading(puzzle, C)
+    nodes = start["nodes"]
+    if not swap_pools:
+        return {"grid": start["grid"], "nodes": nodes, "timed_out": False}
+    gP, gT = np.full(K, -1), np.zeros(K, int)
+    for k in range(K):
+        p = start["grid"][ys[k]][xs[k]]
+        if p is not None and item_pool[p[0]] == cell_pool[k]:
+            gP[k], gT[k] = p
+    nodes += complete(gP, gT)
+    pop = [(gP, gT)]
+    for i in range(1, pop_size):
+        P, T = gP.copy(), gT.copy()
+        if i < pop_size // 3:                                       # greedy start, shaken a little
+            for _ in range(int(rng.integers(1, max(2, K // 10) + 1))):
+                nodes += mutate(P, T)
+        else:                                                       # random assembly
+            P[:] = -1
+            nodes += complete(P, T, greedy=False)
+        pop.append((P, T))
+    fit = np.array([fitness(P, T) for P, T in pop])
+    best_i = int(np.argmin(fit))
+    best_e, best = fit[best_i], (pop[best_i][0].copy(), pop[best_i][1].copy())
+
+    def pick():
+        idx = rng.integers(pop_size, size=tournament)
+        return pop[idx[np.argmin(fit[idx])]]
+
+    # ---- evolve
+    timed_out, stall, gen = False, 0, 0
+    while gen < max_generations and stall < patience and not timed_out:
+        order = np.argsort(fit)
+        new = [pop[i] for i in order[:elite]]
+        while len(new) < pop_size:
+            if timer.up():
+                timed_out = True
+                break
+            P, T = crossover(pick(), pick())
+            nodes += K
+            if rng.random() < mutation_rate:
+                nodes += mutate(P, T)
+            new.append((P, T))
+        pop = new
+        fit = np.array([fitness(P, T) for P, T in pop])
+        pop_size = len(pop)
+        i = int(np.argmin(fit))
+        if fit[i] < best_e - 1e-9:
+            best_e, best, stall = fit[i], (pop[i][0].copy(), pop[i][1].copy()), 0
+        else:
+            stall += 1
+        gen += 1
+
+    P, T = best
+    grid = [[(int(P[y * W + x]), int(T[y * W + x])) if P[y * W + x] < N else None for x in range(W)]
+            for y in range(R)]
+    return {"grid": grid, "nodes": nodes, "timed_out": timed_out, "generations": gen}
 
 
 # ------------------------------------------------------------------ learned edge scorer

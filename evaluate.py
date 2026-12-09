@@ -15,10 +15,10 @@ from common import BOTTOM, DIRS, RIGHT, build_cost_table, opposite, side_facing
 from person1_brute_color import brute_force, color_scorer
 from person2_greedy_gradient import gradient_scorer, greedy_confident, greedy_reading
 from person3_csp_shape import csp, shape_scorer
-from person4_anneal_learned import anneal, learned_scorer
+from person4_anneal_learned import anneal, genetic, learned_scorer
 
 SEARCHES = {"brute": brute_force, "greedy_reading": greedy_reading, "greedy_confident": greedy_confident,
-            "csp": csp, "anneal": anneal}
+            "csp": csp, "anneal": anneal, "genetic": genetic}
 SCORERS = {"color": color_scorer, "gradient": gradient_scorer, "shape": shape_scorer, "learned": learned_scorer}
 
 BEST_SCORER = "gradient"     # update after E2 shows which scorer wins
